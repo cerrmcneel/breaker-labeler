@@ -146,18 +146,31 @@ class LabelerApp:
         # Handle the user closing the window via the 'X' button
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         
-        self.label = tk.Label(self.root)
-        self.label.pack(expand=True, fill="both")
+        self.canvas = tk.Canvas(self.root, bg="gray")
+        self.canvas.pack(expand=True, fill="both")
         
         self.unlabeled_images, self.total_images, self.total_labeled = get_unlabeled_images(self.data_dir)
         self.photo = None
         self.original_image = None
         self.zoom_factor = 1.0
+        self.pan_x = 400
+        self.pan_y = 400
+        self.start_x = 0
+        self.start_y = 0
+        self.image_item = None
         
         # Configure mouse scroll to zoom
-        self.label.bind("<MouseWheel>", self.on_mouse_zoom)
-        self.label.bind("<Button-4>", self.on_mouse_zoom)  # Linux scroll up
-        self.label.bind("<Button-5>", self.on_mouse_zoom)  # Linux scroll down
+        self.canvas.bind("<MouseWheel>", self.on_mouse_zoom)
+        self.canvas.bind("<Button-4>", self.on_mouse_zoom)  # Linux scroll up
+        self.canvas.bind("<Button-5>", self.on_mouse_zoom)  # Linux scroll down
+        
+        # Configure mouse drag to pan
+        self.canvas.bind("<ButtonPress-1>", self.on_pan_start)
+        self.canvas.bind("<B1-Motion>", self.on_pan_motion)
+        
+        # Configure key to rotate
+        self.root.bind("r", self.on_rotate)
+        self.root.bind("R", self.on_rotate)
         
         # We start the CLI loop in a daemon thread so it runs alongside the UI
         self.cli_thread = threading.Thread(target=self.cli_loop, daemon=True)
@@ -179,10 +192,30 @@ class LabelerApp:
             
         self.update_image_display()
 
+    def on_pan_start(self, event):
+        self.start_x = event.x
+        self.start_y = event.y
+
+    def on_pan_motion(self, event):
+        dx = event.x - self.start_x
+        dy = event.y - self.start_y
+        self.pan_x += dx
+        self.pan_y += dy
+        self.start_x = event.x
+        self.start_y = event.y
+        self.update_image_display()
+
+    def on_rotate(self, event):
+        if self.original_image:
+            self.original_image = self.original_image.rotate(-90, expand=True)
+            self.update_image_display()
+
     def show_image(self, path):
         try:
             self.original_image = Image.open(path)
             self.zoom_factor = 1.0 # reset zoom
+            self.pan_x = self.root.winfo_width() // 2 if self.root.winfo_width() > 1 else 400
+            self.pan_y = self.root.winfo_height() // 2 if self.root.winfo_height() > 1 else 400
             self.update_image_display()
         except Exception as e:
             print(f"\n[Error] Could not load image {path}: {e}")
@@ -192,18 +225,16 @@ class LabelerApp:
         
         # Calculate new sizes based on zoom factor
         width, height = self.original_image.size
-        new_size = (int(width * self.zoom_factor), int(height * self.zoom_factor))
+        new_size = (max(1, int(width * self.zoom_factor)), max(1, int(height * self.zoom_factor)))
         
-        # Ensure it fits nicely in the 800x800 box while zoomed
         img_resized = self.original_image.resize(new_size, Image.Resampling.LANCZOS)
-        
-        # If zoomed out, pad it. If zoomed in, it might crop slightly based on layout or we can just show it.
-        if new_size[0] < 800 and new_size[1] < 800:
-            # We want to keep it centered when zoomed out
-            pass
             
         self.photo = ImageTk.PhotoImage(img_resized)
-        self.label.config(image=self.photo)
+        if self.image_item is None:
+            self.image_item = self.canvas.create_image(self.pan_x, self.pan_y, image=self.photo, anchor="center")
+        else:
+            self.canvas.itemconfig(self.image_item, image=self.photo)
+            self.canvas.coords(self.image_item, self.pan_x, self.pan_y)
             
     def print_summary(self):
         print(f"\n{'='*30}")
@@ -226,24 +257,33 @@ class LabelerApp:
             self.root.after(0, self.root.destroy)
             return
         
-        for img_path in self.unlabeled_images:
+        img_index = 0
+        while img_index < len(self.unlabeled_images):
+            img_path = self.unlabeled_images[img_index]
             filename = os.path.basename(img_path)
             
             # Request the main thread to update the image
             self.root.after(0, self.show_image, img_path)
             
             print(f"\n{'='*50}")
-            print(f"Current Image: {filename}")
+            print(f"Current Image {img_index + 1}/{len(self.unlabeled_images)}: {filename}")
             print(f"{'='*50}")
             
-            action = input("Press 's' to skip, 'q' to save and quit, or ENTER to label: ").strip().lower()
+            action = input("Press 's' to skip, 'p' for previous image, 'q' to save and quit, or ENTER to label: ").strip().lower()
             
             if action == 'q':
                 print("Quitting safely...")
                 self.root.after(0, self.root.destroy)
                 return
+            elif action == 'p':
+                if img_index > 0:
+                    img_index -= 1
+                else:
+                    print("Already at the first image.")
+                continue
             elif action == 's':
                 print(f"Skipping {filename}...")
+                img_index += 1
                 continue
                 
             try:
@@ -258,48 +298,76 @@ class LabelerApp:
                     guessed_country = parts[0] if len(parts) > 1 else 'Unknown'
 
                 # Data entry
-                print("\n--- Enter Data (Leave blank if unknown) ---")
+                print("\n--- Enter Data (Leave blank if unknown, type '<' to go back one column) ---")
                 
-                print(f"Detected Country: {guessed_country}")
-                c_in = input(f"Select Country (e.g. ES, PT, FR) [Press ENTER for {guessed_country}]: ").strip()
-                country = c_in if c_in else guessed_country
-
-                has_rcd = input("RCD Standard - has_rcd (0/1): ").strip()
-                has_rcd_si = input("RCD Super-Immunized - has_rcd_si (0/1): ").strip()
+                answers = {}
+                fields = ["country", "has_rcd", "has_rcd_si", "has_iga", "iga_amp", "has_ovp", "mcb_values", "comments", "panel_age"]
+                field_idx = 0
                 
-                has_iga = input("IGA Check - has_iga (0/1): ").strip()
-                iga_amp = input("IGA Check - iga_amp (integer, e.g., 25, 40): ").strip()
-                has_ovp = input("Protection - has_ovp (surge protection, 0/1): ").strip()
+                while field_idx < len(fields):
+                    field = fields[field_idx]
+                    val = ""
+                    
+                    if field == "country":
+                        print(f"Detected Country: {guessed_country}")
+                        c_in = input(f"Select Country (e.g. ES, PT, FR) [Press ENTER for {guessed_country}]: ").strip()
+                        if c_in == '<':
+                            print("Already at the first column.")
+                            continue
+                        val = c_in if c_in else guessed_country
+                            
+                    elif field == "has_rcd":
+                        val = input("RCD Standard - has_rcd (0/1): ").strip()
+                    elif field == "has_rcd_si":
+                        val = input("RCD Super-Immunized - has_rcd_si (0/1): ").strip()
+                    elif field == "has_iga":
+                        val = input("IGA Check - has_iga (0/1): ").strip()
+                    elif field == "iga_amp":
+                        val = input("IGA Check - iga_amp (integer, e.g., 25, 40): ").strip()
+                    elif field == "has_ovp":
+                        val = input("Protection - has_ovp (surge protection, 0/1): ").strip()
+                    elif field == "mcb_values":
+                        mcb_raw = input("Breaker Array - mcb_values (amperages separated by commas, e.g., '10,16,16,20'): ").strip()
+                        if mcb_raw == '<':
+                            val = '<'
+                        else:
+                            try:
+                                nums = [int(x.strip()) for x in mcb_raw.split(',') if x.strip()]
+                                nums.sort()
+                                val = ','.join(map(str, nums))
+                            except ValueError:
+                                print("Warning: Non-integer MCB values detected.")
+                                val = mcb_raw
+                    elif field == "comments":
+                        val = input("Expert Note - comments: ").strip()
+                    elif field == "panel_age":
+                        print("\nOptions for panel_age:")
+                        print("1: < 5 years")
+                        print("2: 5-10 years")
+                        print("3: 10-15 years")
+                        print("4: 15 years")
+                        print("5: > 20 years")
+                        age_idx = input("Select panel age (1-5) [Leave blank if unknown]: ").strip()
+                        if age_idx == '<':
+                            val = '<'
+                        else:
+                            if age_idx == '1': val = "< 5 years"
+                            elif age_idx == '2': val = "5-10 years"
+                            elif age_idx == '3': val = "10-15 years"
+                            elif age_idx == '4': val = "15 years"
+                            elif age_idx == '5': val = "> 20 years"
+                            else: val = ""
+                    
+                    if val == '<':
+                        field_idx -= 1
+                        continue
+                        
+                    answers[field] = val
+                    field_idx += 1
                 
-                mcb_values = input("Breaker Array - mcb_values (amperages separated by commas, e.g., '10,16,16,20'): ").strip()
-                comments = input("Expert Note - comments: ").strip()
-                
-                print("\nOptions for panel_age:")
-                print("1: < 5 años")
-                print("2: 5-10 años")
-                print("3: 10-15 años")
-                print("4: 15 años")
-                age_idx = input("Select panel age (1-4) [Leave blank if unknown]: ").strip()
-                panel_age = ""
-                if age_idx == '1': panel_age = "< 5 años"
-                elif age_idx == '2': panel_age = "5-10 años"
-                elif age_idx == '3': panel_age = "10-15 años"
-                elif age_idx == '4': panel_age = "15 años"
-                
-                data = {
-                    'country': country,
-                    'panel_age': panel_age,
-                    'has_rcd': has_rcd,
-                    'has_rcd_si': has_rcd_si,
-                    'has_iga': has_iga,
-                    'iga_amp': iga_amp,
-                    'has_ovp': has_ovp,
-                    'mcb_values': mcb_values,
-                    'comments': comments
-                }
-                
-                save_annotation(data, filename)
+                save_annotation(answers, filename)
                 print(f"[Success] Saved data for {filename}.")
+                img_index += 1
                 
             except Exception as e:
                 print(f"[Error] Failed to save data: {e}")
