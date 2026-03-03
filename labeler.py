@@ -5,14 +5,15 @@ from datetime import datetime
 import threading
 import tkinter as tk
 from tkinter import filedialog
-from PIL import Image, ImageTk
+from PIL import Image, ImageTk, ImageOps
 import json
+import hashlib
 
 DATA_DIR = os.path.join('data', 'images', 'raw_uploads')
 LOG_FILE = os.path.join('data', 'images', 'upload_log.json')
 
 CSV_FILE = 'breaker_dataset.csv'
-FIELDNAMES = ['filename', 'timestamp', 'country', 'panel_age', 'has_iga', 'iga_amp', 'has_ovp', 'has_rcd_si', 'mcb_values', 'num_mcbs', 'comments']
+FIELDNAMES = ['filename', 'timestamp', 'country', 'panel_age', 'has_rcd', 'has_rcd_si', 'has_iga', 'iga_amp', 'has_ovp', 'mcb_values', 'num_mcbs', 'comments']
 
 def get_country_from_log(filename, log_path=LOG_FILE):
     if not os.path.exists(log_path):
@@ -32,7 +33,7 @@ def get_country_from_log(filename, log_path=LOG_FILE):
         
     return 'Unknown'
 
-def get_unlabeled_images(data_dir):
+def get_labeled_files():
     labeled_files = set()
     if os.path.exists(CSV_FILE):
         with open(CSV_FILE, mode='r', encoding='utf-8') as f:
@@ -40,13 +41,44 @@ def get_unlabeled_images(data_dir):
             for row in reader:
                 labeled_files.add(row['filename'])
                 
+    return labeled_files
+
+def get_all_images(data_dir):
     all_images = []
     # Add different standard image extensions
     for ext in ('*.jpg', '*.jpeg', '*.png', '*.JPG', '*.JPEG', '*.PNG'):
         all_images.extend(glob.glob(os.path.join(data_dir, ext)))
+    # Deduplicate paths (Windows glob is case-insensitive, so *.jpg and *.JPG will find the same files)
+    return list(set(os.path.normpath(p) for p in all_images))
+
+def get_unlabeled_images(data_dir):
+    labeled_files = get_labeled_files()
+    all_images = get_all_images(data_dir)
         
     unlabeled = [img for img in all_images if os.path.basename(img) not in labeled_files]
-    return sorted(unlabeled)
+    return sorted(unlabeled), len(all_images), len(labeled_files)
+
+def remove_duplicate_images(data_dir):
+    all_images = get_all_images(data_dir)
+    seen_hashes = set()
+    duplicates_removed = 0
+    
+    for img_path in all_images:
+        try:
+            with open(img_path, "rb") as f:
+                file_hash = hashlib.sha256(f.read()).hexdigest()
+                
+            if file_hash in seen_hashes:
+                os.remove(img_path)
+                print(f"[Duplicate Filter] Removed exact duplicate: {os.path.basename(img_path)}")
+                duplicates_removed += 1
+            else:
+                seen_hashes.add(file_hash)
+        except Exception as e:
+            print(f"[Error] Could not process {img_path} for duplicate check: {e}")
+            
+    if duplicates_removed > 0:
+        print(f"[Duplicate Filter] Successfully removed {duplicates_removed} duplicate files.")
 
 def save_annotation(data, filename):
     file_exists = os.path.exists(CSV_FILE)
@@ -73,10 +105,11 @@ def save_annotation(data, filename):
         'timestamp': datetime.now().isoformat(timespec='seconds'),
         'country': country,
         'panel_age': data.get('panel_age', ''),
+        'has_rcd': data.get('has_rcd', ''),
+        'has_rcd_si': data.get('has_rcd_si', ''),
         'has_iga': data.get('has_iga', ''),
         'iga_amp': data.get('iga_amp', ''),
         'has_ovp': data.get('has_ovp', ''),
-        'has_rcd_si': data.get('has_rcd_si', ''),
         'mcb_values': mcb_values,
         'num_mcbs': num_mcbs,
         'comments': data.get('comments', '')
@@ -107,40 +140,91 @@ class LabelerApp:
             print("No folder selected. Exiting...")
             os._exit(0)
             
+        print("\nScanning selected folder for duplicate content...")
+        remove_duplicate_images(self.data_dir)
+            
         # Handle the user closing the window via the 'X' button
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         
         self.label = tk.Label(self.root)
         self.label.pack(expand=True, fill="both")
         
-        self.unlabeled_images = get_unlabeled_images(self.data_dir)
+        self.unlabeled_images, self.total_images, self.total_labeled = get_unlabeled_images(self.data_dir)
         self.photo = None
+        self.original_image = None
+        self.zoom_factor = 1.0
+        
+        # Configure mouse scroll to zoom
+        self.label.bind("<MouseWheel>", self.on_mouse_zoom)
+        self.label.bind("<Button-4>", self.on_mouse_zoom)  # Linux scroll up
+        self.label.bind("<Button-5>", self.on_mouse_zoom)  # Linux scroll down
         
         # We start the CLI loop in a daemon thread so it runs alongside the UI
         self.cli_thread = threading.Thread(target=self.cli_loop, daemon=True)
         
     def on_close(self):
+        self.print_summary()
         print("\n[GUI Closed] Exiting safely...")
         os._exit(0)
         
+    def on_mouse_zoom(self, event):
+        if not self.original_image:
+            return
+            
+        # Respond to scroll
+        if event.num == 5 or event.delta < 0:  # scroll down / out
+            self.zoom_factor = max(0.2, self.zoom_factor * 0.9)
+        if event.num == 4 or event.delta > 0:  # scroll up / in
+            self.zoom_factor = min(5.0, self.zoom_factor * 1.1)
+            
+        self.update_image_display()
+
     def show_image(self, path):
         try:
-            img = Image.open(path)
-            # Resize image to fit inside 800x800 bounding box, maintaining aspect ratio
-            img.thumbnail((800, 800))
-            self.photo = ImageTk.PhotoImage(img)
-            self.label.config(image=self.photo)
+            self.original_image = Image.open(path)
+            self.zoom_factor = 1.0 # reset zoom
+            self.update_image_display()
         except Exception as e:
             print(f"\n[Error] Could not load image {path}: {e}")
             
+    def update_image_display(self):
+        if not self.original_image: return
+        
+        # Calculate new sizes based on zoom factor
+        width, height = self.original_image.size
+        new_size = (int(width * self.zoom_factor), int(height * self.zoom_factor))
+        
+        # Ensure it fits nicely in the 800x800 box while zoomed
+        img_resized = self.original_image.resize(new_size, Image.Resampling.LANCZOS)
+        
+        # If zoomed out, pad it. If zoomed in, it might crop slightly based on layout or we can just show it.
+        if new_size[0] < 800 and new_size[1] < 800:
+            # We want to keep it centered when zoomed out
+            pass
+            
+        self.photo = ImageTk.PhotoImage(img_resized)
+        self.label.config(image=self.photo)
+            
+    def print_summary(self):
+        print(f"\n{'='*30}")
+        print("SESSION SUMMARY")
+        print(f"{'='*30}")
+        labeled = len(get_labeled_files())
+        total = max(1, len(get_all_images(self.data_dir)))
+        print(f"Total Photos Submitted: {total}")
+        print(f"Total Labeled: {labeled}")
+        print(f"Pending to Label: {total - labeled}")
+        print(f"Progress to Goal (100): {min(100.0, (labeled / 100) * 100):.1f}%")
+        print(f"{'='*30}\n")
+            
     def cli_loop(self):
+        self.print_summary()
+        
         if not self.unlabeled_images:
             print(f"No unlabeled images found in '{self.data_dir}'.")
             print("Please add images to continue.")
             self.root.after(0, self.root.destroy)
             return
-            
-        print(f"Found {len(self.unlabeled_images)} unlabeled image(s).")
         
         for img_path in self.unlabeled_images:
             filename = os.path.basename(img_path)
@@ -180,10 +264,13 @@ class LabelerApp:
                 c_in = input(f"Select Country (e.g. ES, PT, FR) [Press ENTER for {guessed_country}]: ").strip()
                 country = c_in if c_in else guessed_country
 
+                has_rcd = input("RCD Standard - has_rcd (0/1): ").strip()
+                has_rcd_si = input("RCD Super-Immunized - has_rcd_si (0/1): ").strip()
+                
                 has_iga = input("IGA Check - has_iga (0/1): ").strip()
                 iga_amp = input("IGA Check - iga_amp (integer, e.g., 25, 40): ").strip()
-                has_ovp = input("Protection - has_ovp (0/1): ").strip()
-                has_rcd_si = input("Protection - has_rcd_si (0/1): ").strip()
+                has_ovp = input("Protection - has_ovp (surge protection, 0/1): ").strip()
+                
                 mcb_values = input("Breaker Array - mcb_values (amperages separated by commas, e.g., '10,16,16,20'): ").strip()
                 comments = input("Expert Note - comments: ").strip()
                 
@@ -202,10 +289,11 @@ class LabelerApp:
                 data = {
                     'country': country,
                     'panel_age': panel_age,
+                    'has_rcd': has_rcd,
+                    'has_rcd_si': has_rcd_si,
                     'has_iga': has_iga,
                     'iga_amp': iga_amp,
                     'has_ovp': has_ovp,
-                    'has_rcd_si': has_rcd_si,
                     'mcb_values': mcb_values,
                     'comments': comments
                 }
