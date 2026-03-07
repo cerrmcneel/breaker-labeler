@@ -13,7 +13,7 @@ DATA_DIR = os.path.join('data', 'images', 'raw_uploads')
 LOG_FILE = os.path.join('data', 'images', 'upload_log.json')
 
 CSV_FILE = 'breaker_dataset.csv'
-FIELDNAMES = ['filename', 'timestamp', 'country', 'panel_age', 'has_rcd', 'has_rcd_si', 'has_iga', 'iga_amp', 'has_ovp', 'mcb_values', 'num_mcbs', 'comments']
+FIELDNAMES = ['filename', 'timestamp', 'country', 'panel_age', 'phase_type', 'has_rcd', 'has_rcd_si', 'has_iga', 'iga_amp', 'has_ovp', 'mcb_values', 'num_mcbs', 'comments', 'number_rcd']
 
 def get_country_from_log(filename, log_path=LOG_FILE):
     if not os.path.exists(log_path):
@@ -33,15 +33,17 @@ def get_country_from_log(filename, log_path=LOG_FILE):
         
     return 'Unknown'
 
-def get_labeled_files():
-    labeled_files = set()
+def get_labeled_data():
+    labeled_data = {}
     if os.path.exists(CSV_FILE):
         with open(CSV_FILE, mode='r', encoding='utf-8') as f:
             reader = csv.DictReader(f)
             for row in reader:
-                labeled_files.add(row['filename'])
-                
-    return labeled_files
+                labeled_data[row['filename']] = row
+    return labeled_data
+
+def get_labeled_files():
+    return set(get_labeled_data().keys())
 
 def get_all_images(data_dir):
     all_images = []
@@ -105,6 +107,7 @@ def save_annotation(data, filename):
         'timestamp': datetime.now().isoformat(timespec='seconds'),
         'country': country,
         'panel_age': data.get('panel_age', ''),
+        'phase_type': data.get('phase_type', ''),
         'has_rcd': data.get('has_rcd', ''),
         'has_rcd_si': data.get('has_rcd_si', ''),
         'has_iga': data.get('has_iga', ''),
@@ -112,14 +115,32 @@ def save_annotation(data, filename):
         'has_ovp': data.get('has_ovp', ''),
         'mcb_values': mcb_values,
         'num_mcbs': num_mcbs,
-        'comments': data.get('comments', '')
+        'comments': data.get('comments', ''),
+        'number_rcd': data.get('number_rcd', '')
     }
     
-    with open(CSV_FILE, mode='a', newline='', encoding='utf-8') as f:
+    rows = []
+    if file_exists:
+        with open(CSV_FILE, mode='r', encoding='utf-8') as f:
+            reader = csv.DictReader(f)
+            rows = list(reader)
+            
+    found = False
+    for i, r in enumerate(rows):
+        if r['filename'] == filename:
+            rows[i] = row
+            found = True
+            break
+            
+    if not found:
+        rows.append(row)
+    
+    with open(CSV_FILE, mode='w', newline='', encoding='utf-8') as f:
         writer = csv.DictWriter(f, fieldnames=FIELDNAMES)
-        if not file_exists:
-            writer.writeheader()
-        writer.writerow(row)
+        writer.writeheader()
+        for r in rows:
+            filtered_r = {k: v for k, v in r.items() if k in FIELDNAMES}
+            writer.writerow(filtered_r)
 
 class LabelerApp:
     def __init__(self):
@@ -251,11 +272,30 @@ class LabelerApp:
     def cli_loop(self):
         self.print_summary()
         
-        if not self.unlabeled_images:
-            print(f"No unlabeled images found in '{self.data_dir}'.")
-            print("Please add images to continue.")
-            self.root.after(0, self.root.destroy)
-            return
+        mode_str = input("\nDo you want to (N)ew images or (R)eview existing? [Default: N]: ").strip().lower()
+        self.labeled_data = get_labeled_data()
+        self.is_review_mode = (mode_str == 'r')
+        
+        if self.is_review_mode:
+            all_images = get_all_images(self.data_dir)
+            all_basenames = {os.path.basename(p): p for p in all_images}
+            
+            review_images = []
+            for f in self.labeled_data.keys():
+                if f in all_basenames:
+                    review_images.append(all_basenames[f])
+            
+            self.unlabeled_images = sorted(review_images)
+            if not self.unlabeled_images:
+                print("No labeled images found in directory to review.")
+                self.root.after(0, self.root.destroy)
+                return
+        else:
+            if not self.unlabeled_images:
+                print(f"No unlabeled images found in '{self.data_dir}'.")
+                print("Please add images to continue.")
+                self.root.after(0, self.root.destroy)
+                return
         
         img_index = 0
         while img_index < len(self.unlabeled_images):
@@ -269,8 +309,15 @@ class LabelerApp:
             print(f"Current Image {img_index + 1}/{len(self.unlabeled_images)}: {filename}")
             print(f"{'='*50}")
             
-            action = input("Press 's' to skip, 'p' for previous image, 'q' to save and quit, or ENTER to label: ").strip().lower()
+            prompt_msg = "Press 's' to skip, 'p' for previous image, 'q' to save and quit"
+            if self.is_review_mode:
+                prompt_msg += ", 'e' to force edit all, or ENTER to label missing: "
+            else:
+                prompt_msg += ", or ENTER to label: "
             
+            action = input(prompt_msg).strip().lower()
+            
+            force_edit = False
             if action == 'q':
                 print("Quitting safely...")
                 self.root.after(0, self.root.destroy)
@@ -285,6 +332,8 @@ class LabelerApp:
                 print(f"Skipping {filename}...")
                 img_index += 1
                 continue
+            elif action == 'e' and self.is_review_mode:
+                force_edit = True
                 
             try:
                 # Try to get the dynamic log path matching the selected data_dir
@@ -300,46 +349,88 @@ class LabelerApp:
                 # Data entry
                 print("\n--- Enter Data (Leave blank if unknown, type '<' to go back one column) ---")
                 
-                answers = {}
-                fields = ["country", "has_rcd", "has_rcd_si", "has_iga", "iga_amp", "has_ovp", "mcb_values", "comments", "panel_age"]
+                existing_row = self.labeled_data.get(filename, {})
+                answers = existing_row.copy()
+                
+                all_fields = ["country", "phase_type", "has_rcd", "has_rcd_si", "number_rcd", "has_iga", "iga_amp", "has_ovp", "mcb_values", "comments", "panel_age"]
+                
+                if self.is_review_mode and not force_edit:
+                    fields = [f for f in all_fields if not existing_row.get(f)]
+                    if not fields:
+                        print("All fields are already filled for this image. Skipping prompt...")
+                else:
+                    fields = all_fields
+                    
                 field_idx = 0
                 
                 while field_idx < len(fields):
                     field = fields[field_idx]
                     val = ""
+                    def_val = existing_row.get(field, "")
                     
                     if field == "country":
                         print(f"Detected Country: {guessed_country}")
-                        c_in = input(f"Select Country (e.g. ES, PT, FR) [Press ENTER for {guessed_country}]: ").strip()
+                        if not def_val: def_val = guessed_country
+                        c_in = input(f"Select Country (e.g. ES, PT, FR) [Press ENTER for {def_val}]: ").strip()
                         if c_in == '<':
                             print("Already at the first column.")
                             continue
-                        val = c_in if c_in else guessed_country
+                        val = c_in if c_in else def_val
                             
+                    elif field == "phase_type":
+                        prompt = f"Phase Type - Single (1) or Three Phase (3) [{def_val}]: " if def_val else "Phase Type - Single (1) or Three Phase (3): "
+                        val_in = input(prompt).strip()
+                        if val_in == '<': val = '<'
+                        else: val = val_in if val_in else def_val
                     elif field == "has_rcd":
-                        val = input("RCD Standard - has_rcd (0/1): ").strip()
+                        prompt = f"RCD Standard - has_rcd (0/1) [{def_val}]: " if def_val else "RCD Standard - has_rcd (0/1): "
+                        val_in = input(prompt).strip()
+                        if val_in == '<': val = '<'
+                        else: val = val_in if val_in else def_val
                     elif field == "has_rcd_si":
-                        val = input("RCD Super-Immunized - has_rcd_si (0/1): ").strip()
+                        prompt = f"RCD Super-Immunized - has_rcd_si (0/1) [{def_val}]: " if def_val else "RCD Super-Immunized - has_rcd_si (0/1): "
+                        val_in = input(prompt).strip()
+                        if val_in == '<': val = '<'
+                        else: val = val_in if val_in else def_val
+                    elif field == "number_rcd":
+                        prompt = f"Number of RCDs - number_rcd (integer) [{def_val}]: " if def_val else "Number of RCDs - number_rcd (integer): "
+                        val_in = input(prompt).strip()
+                        if val_in == '<': val = '<'
+                        else: val = val_in if val_in else def_val
                     elif field == "has_iga":
-                        val = input("IGA Check - has_iga (0/1): ").strip()
+                        prompt = f"IGA Check - has_iga (0/1) [{def_val}]: " if def_val else "IGA Check - has_iga (0/1): "
+                        val_in = input(prompt).strip()
+                        if val_in == '<': val = '<'
+                        else: val = val_in if val_in else def_val
                     elif field == "iga_amp":
-                        val = input("IGA Check - iga_amp (integer, e.g., 25, 40): ").strip()
+                        prompt = f"IGA Check - iga_amp (integer, e.g., 25, 40) [{def_val}]: " if def_val else "IGA Check - iga_amp (integer, e.g., 25, 40): "
+                        val_in = input(prompt).strip()
+                        if val_in == '<': val = '<'
+                        else: val = val_in if val_in else def_val
                     elif field == "has_ovp":
-                        val = input("Protection - has_ovp (surge protection, 0/1): ").strip()
+                        prompt = f"Protection - has_ovp (surge protection, 0/1) [{def_val}]: " if def_val else "Protection - has_ovp (surge protection, 0/1): "
+                        val_in = input(prompt).strip()
+                        if val_in == '<': val = '<'
+                        else: val = val_in if val_in else def_val
                     elif field == "mcb_values":
-                        mcb_raw = input("Breaker Array - mcb_values (amperages separated by commas, e.g., '10,16,16,20'): ").strip()
+                        prompt = f"Breaker Array - mcb_values (amperages separated by commas, e.g., '10,16,16,20') [{def_val}]: " if def_val else "Breaker Array - mcb_values (amperages separated by commas, e.g., '10,16,16,20'): "
+                        mcb_raw = input(prompt).strip()
                         if mcb_raw == '<':
                             val = '<'
                         else:
+                            val_raw = mcb_raw if mcb_raw else def_val
                             try:
-                                nums = [int(x.strip()) for x in mcb_raw.split(',') if x.strip()]
+                                nums = [int(x.strip()) for x in val_raw.split(',') if x.strip()]
                                 nums.sort()
                                 val = ','.join(map(str, nums))
                             except ValueError:
                                 print("Warning: Non-integer MCB values detected.")
-                                val = mcb_raw
+                                val = val_raw
                     elif field == "comments":
-                        val = input("Expert Note - comments: ").strip()
+                        prompt = f"Expert Note - comments [{def_val}]: " if def_val else "Expert Note - comments: "
+                        val_in = input(prompt).strip()
+                        if val_in == '<': val = '<'
+                        else: val = val_in if val_in else def_val
                     elif field == "panel_age":
                         print("\nOptions for panel_age:")
                         print("1: < 5 years")
@@ -347,16 +438,19 @@ class LabelerApp:
                         print("3: 10-15 years")
                         print("4: 15 years")
                         print("5: > 20 years")
-                        age_idx = input("Select panel age (1-5) [Leave blank if unknown]: ").strip()
+                        prompt = f"Select panel age (1-5) [Current: {def_val}]: " if def_val else "Select panel age (1-5) [Leave blank if unknown]: "
+                        age_idx = input(prompt).strip()
                         if age_idx == '<':
                             val = '<'
+                        elif age_idx == '':
+                            val = def_val
                         else:
                             if age_idx == '1': val = "< 5 years"
                             elif age_idx == '2': val = "5-10 years"
                             elif age_idx == '3': val = "10-15 years"
                             elif age_idx == '4': val = "15 years"
                             elif age_idx == '5': val = "> 20 years"
-                            else: val = ""
+                            else: val = def_val
                     
                     if val == '<':
                         field_idx -= 1
@@ -366,6 +460,7 @@ class LabelerApp:
                     field_idx += 1
                 
                 save_annotation(answers, filename)
+                self.labeled_data[filename] = answers
                 print(f"[Success] Saved data for {filename}.")
                 img_index += 1
                 
